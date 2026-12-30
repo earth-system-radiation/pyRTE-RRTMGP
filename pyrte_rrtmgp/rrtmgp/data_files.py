@@ -1,14 +1,16 @@
 """Data download utilities and file name enums (lists) for pyRTE-RRTMGP."""
 
+import filecmp
 import hashlib
 import os
 import platform
 import tarfile
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal, Union
+from tempfile import TemporaryDirectory
 
 import requests
+from filelock import FileLock
 
 
 class GasOpticsFiles(StrEnum):
@@ -95,8 +97,7 @@ def get_cache_dir() -> str:
     cache_path = os.path.join(cache_path, "pyrte_rrtmgp")
 
     # Create the directory if it doesn't exist
-    if not os.path.exists(cache_path):
-        os.makedirs(cache_path)
+    os.makedirs(cache_path, exist_ok=True)
 
     return cache_path
 
@@ -114,55 +115,59 @@ def download_rrtmgp_data() -> str:
         requests.exceptions.RequestException: If download fails
         tarfile.TarError: If extraction fails
     """
-    # Directory where the data will be stored
-    cache_dir = get_cache_dir()
+    cache_dir = Path(get_cache_dir())
+    archive = cache_dir / f"{REF}.tar.gz"
+    checksum_file = cache_dir / f"{archive.name}.sha256"
+    data_dir = cache_dir / f"rrtmgp-data-{REF.removeprefix('v')}"
+    marker = data_dir / ".pyrte-extracted.sha256"
 
-    # Path to the downloaded file
-    file_path = os.path.join(cache_dir, f"{REF}.tar.gz")
+    # A lock per release is shared by processes, not just by Python threads.
+    with FileLock(str(archive) + ".lock"):
+        checksum = _get_file_checksum(archive) if archive.is_file() else ""
+        download = not checksum or (
+            checksum_file.is_file() and checksum_file.read_text() != checksum
+        )
+        if not download and marker.is_file() and marker.read_text() == checksum:
+            return str(data_dir)
 
-    # Path to the file containing the checksum of the downloaded file
-    checksum_file_path = os.path.join(cache_dir, f"{REF}.tar.gz.sha256")
+        with TemporaryDirectory(dir=cache_dir) as temp:
+            stage = Path(temp)
+            source = archive
+            if download:
+                source = stage / archive.name
+                with requests.get(DATA_URL, stream=True) as response:
+                    response.raise_for_status()
+                    with source.open("wb") as f:
+                        for chunk in response.iter_content(chunk_size=8192):
+                            f.write(chunk)
+                checksum = _get_file_checksum(source)
 
-    # Download the file if it doesn't exist or if the checksum doesn't match
-    if not os.path.exists(file_path) or (
-        os.path.exists(checksum_file_path)
-        and _get_file_checksum(checksum_file_path)
-        != _get_file_checksum(file_path, mode="rb")
-    ):
-        response = requests.get(DATA_URL, stream=True)
-        response.raise_for_status()
+            with tarfile.open(source) as tar:
+                tar.extractall(path=stage, filter="data")
 
-        with open(file_path, "wb") as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-
-        # Save the checksum of the downloaded file
-        with open(checksum_file_path, "w") as f:
-            f.write(_get_file_checksum(file_path, mode="rb"))
-
-    # Uncompress the file
-    with tarfile.open(file_path) as tar:
-        tar.extractall(path=cache_dir, filter="data")
-
-    # Handle both tag and branch names in the extracted directory name
-    # For tags like "v1.8.2", remove the "v" prefix
-    # For branches like "main", use as-is
-    ref_dirname = REF[1:] if REF.startswith("v") else REF
-    return os.path.join(cache_dir, f"rrtmgp-data-{ref_dirname}")
+            # Only complete extractions are made visible to subsequent callers.
+            marker.unlink(missing_ok=True)
+            _publish_extraction(stage / data_dir.name, data_dir)
+            if download:
+                source.replace(archive)
+            (stage / checksum_file.name).write_text(checksum)
+            (stage / checksum_file.name).replace(checksum_file)
+            marker.write_text(checksum)
+    return str(data_dir)
 
 
-def _get_file_checksum(
-    filepath: Union[str, Path], mode: Literal["r", "rb"] = "r"
-) -> str:
-    """Calculate SHA256 checksum of a file or read existing checksum.
+def _publish_extraction(staged: Path, target: Path) -> None:
+    """Install a complete tree without truncating files in a legacy cache."""
+    if not target.exists():
+        staged.replace(target)
+    elif staged.is_dir() and not staged.is_symlink():
+        for member in staged.iterdir():
+            _publish_extraction(member, target / member.name)
+    elif not filecmp.cmp(staged, target, shallow=False):
+        staged.replace(target)
 
-    Args:
-        filepath: Path to the file
-        mode: File open mode, "r" for text or "rb" for binary
 
-    Returns:
-        str: File content if mode="r", or SHA256 hex digest if mode="rb"
-    """
-    with open(filepath, mode) as f:
-        content = f.read()
-        return hashlib.sha256(content).hexdigest() if mode == "rb" else content
+def _get_file_checksum(filepath: Path) -> str:
+    """Calculate the local archive's SHA256 checksum without buffering it in RAM."""
+    with filepath.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
